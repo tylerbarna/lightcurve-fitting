@@ -8,17 +8,28 @@
 // Device helpers
 // ===========================================================================
 
-__device__ inline double lc_softplus(double x) {
-    return log(1.0 + exp(x)) + 1e-6;
+__device__ inline double lc_softplus_raw(double x) {
+    if (x > 35.0) return x;
+    if (x < -35.0) return exp(x);
+    return log1p(exp(x));
 }
 
-__device__ inline double lc_softplus_grad(double x) {
-    // d/dx softplus(x) = sigmoid(x) = exp(x)/(1+exp(x))
-    return exp(x) / (1.0 + exp(x));
+__device__ inline double lc_softplus(double x) {
+    return lc_softplus_raw(x) + 1e-6;
 }
 
 __device__ inline double lc_sigmoid(double x) {
-    return 1.0 / (1.0 + exp(-x));
+    if (x >= 0.0) {
+        return 1.0 / (1.0 + exp(-x));
+    } else {
+        double ex = exp(x);
+        return ex / (1.0 + ex);
+    }
+}
+
+__device__ inline double lc_softplus_grad(double x) {
+    // d/dx softplus(x) = sigmoid(x)
+    return lc_sigmoid(x);
 }
 
 __device__ inline double lc_log_normal_cdf_d(double x) {
@@ -137,10 +148,15 @@ __device__ inline double lc_afterglow_at(const double* p, double t) {
     double t_b    = exp(p[2]);
     double alpha1 = p[3];
     double alpha2 = p[4];
-    double ps     = lc_softplus(t - t0);
-    double ln_r   = log(ps / t_b);
-    double u1     = exp(2.0 * alpha1 * ln_r);
-    double u2     = exp(2.0 * alpha2 * ln_r);
+    double phase  = t - t0;
+    double s      = fmax(0.05 * t_b, 1e-9);
+    double z      = phase / s;
+    double ps     = s * lc_softplus_raw(z) + 1e-6;
+    double ln_r   = log(ps) - p[2];
+    double e1     = fmin(fmax(2.0 * alpha1 * ln_r, -500.0), 500.0);
+    double e2     = fmin(fmax(2.0 * alpha2 * ln_r, -500.0), 500.0);
+    double u1     = exp(e1);
+    double u2     = exp(e2);
     return a * pow(u1 + u2, -0.5);
 }
 
@@ -319,30 +335,35 @@ __device__ inline void lc_shock_cooling_grad(const double* p, double t, double* 
 
 // Afterglow: params = [log_a, t0, log_t_b, alpha1, alpha2, log_sigma_extra]
 __device__ inline void lc_afterglow_grad(const double* p, double t, double* out) {
-    double a      = exp(p[0]);
-    double t0     = p[1];
-    double t_b    = exp(p[2]);
-    double alpha1 = p[3];
-    double alpha2 = p[4];
-    double phase  = t - t0;
-    double ps     = lc_softplus(phase);
-    double sig_p  = lc_softplus_grad(phase);
-    double r      = ps / t_b;
-    double ln_r   = log(r);
-    double u1     = exp(2.0 * alpha1 * ln_r);
-    double u2     = exp(2.0 * alpha2 * ln_r);
-    double u      = u1 + u2;
-    double flux   = a * pow(u, -0.5);
-    double u15    = pow(u, -1.5);
+    double a        = exp(p[0]);
+    double t0       = p[1];
+    double t_b      = exp(p[2]);
+    double alpha1   = p[3];
+    double alpha2   = p[4];
+    double phase    = t - t0;
+    double raw_s    = 0.05 * t_b;
+    bool   s_active = raw_s > 1e-9;
+    double s        = s_active ? raw_s : 1e-9;
+    double z        = phase / s;
+    double phi      = lc_softplus_raw(z);
+    double sig_z    = lc_sigmoid(z);
+    double ps       = s * phi + 1e-6;
+    double ln_r     = log(ps) - p[2];
+    double e1       = fmin(fmax(2.0 * alpha1 * ln_r, -500.0), 500.0);
+    double e2       = fmin(fmax(2.0 * alpha2 * ln_r, -500.0), 500.0);
+    double u1       = exp(e1);
+    double u2       = exp(e2);
+    double u        = u1 + u2;
+    double flux     = a * pow(u, -0.5);
+    double df_dlnr  = -flux * (alpha1 * u1 + alpha2 * u2) / u;
 
     out[0] = flux;
-    double du_dps   = (2.0 * alpha1 * u1 + 2.0 * alpha2 * u2) / ps;
-    double dflux_dps = a * (-0.5) * u15 * du_dps;
-    out[1] = dflux_dps * (-sig_p);
-    double du_dlog_tb = -(2.0 * alpha1 * u1 + 2.0 * alpha2 * u2);
-    out[2] = a * (-0.5) * u15 * du_dlog_tb;
-    out[3] = a * (-0.5) * u15 * 2.0 * ln_r * u1;
-    out[4] = a * (-0.5) * u15 * 2.0 * ln_r * u2;
+    out[1] = df_dlnr * (-sig_z / ps);
+    double dps_dp2   = s_active ? (s * (phi - z * sig_z)) : 0.0;
+    double dlnr_dp2  = dps_dp2 / ps - 1.0;
+    out[2] = df_dlnr * dlnr_dp2;
+    out[3] = -flux * (u1 / u) * ln_r;
+    out[4] = -flux * (u2 / u) * ln_r;
     out[5] = 0.0;
 }
 
@@ -374,10 +395,11 @@ __device__ inline bool lc_eval_model_grad(int model_id, const double* p, double 
 #define LC_SECS_DAY  86400.0
 
 #define LC_KN_NGRID 200
+#define LC_KN_NSHELLS 60
 
 // MetzgerKN luminosity on a log time grid out to 1.05x the source's largest
-// phase, normalized to its peak. All points of a source share one grid, as in
-// metzger_kn_eval_batch on the CPU.
+// phase, normalized to its peak (60-shell velocity-stratified Metzger 2017 ODE
+// with E_th(0) = 0, matching metzger_kn_eval_batch on the CPU).
 struct LcKnGrid {
     double l[LC_KN_NGRID];
     double log_t_min;
@@ -387,62 +409,72 @@ struct LcKnGrid {
 
 __device__ inline void lc_metzger_kn_grid(const double* p, double phase_max, LcKnGrid* g) {
     g->ok = false;
-    if (phase_max <= 0.01) return;
+    if (phase_max <= 0.005) return;
 
-    double m_ej    = pow(10.0, p[0]) * LC_MSUN_CGS;
-    double v_ej    = pow(10.0, p[1]) * LC_C_CGS_VAL;
-    double kappa_r = pow(10.0, p[2]);
+    double m_tot_msun = fmin(fmax(pow(10.0, p[0]), 1e-7), 10.0);
+    double v0         = fmin(fmax(pow(10.0, p[1]) * LC_C_CGS_VAL, 1e-4 * LC_C_CGS_VAL), 0.99 * LC_C_CGS_VAL);
+    double kappa_r    = fmax(pow(10.0, p[2]), 1e-4);
 
-    g->log_t_min = log(0.01);
-    g->log_t_max = log(phase_max * 1.05);
+    const double beta_vel = 3.0;
+    const double t_min_day = 0.005;
+    g->log_t_min = log(t_min_day);
+    g->log_t_max = log(fmax(phase_max * 1.05, t_min_day * 2.0));
     double log_t_min = g->log_t_min;
     double log_t_max = g->log_t_max;
 
-    double ye = 0.1;
-    double xn0 = 1.0 - 2.0 * ye;
-    double scale = 1e40;
-    double e0 = 0.5 * m_ej * v_ej * v_ej;
-    double e_th = e0 / scale;
-    double e_kin = e0 / scale;
-    double v = v_ej;
-    double r = exp(log_t_min) * LC_SECS_DAY * v;
+    double m_min_msun = fmin(1e-8, m_tot_msun * 1e-4);
+    double log_m_min = log(m_min_msun);
+    double log_m_max = log(m_tot_msun);
+    const int n_active = LC_KN_NSHELLS - 1;
+
+    double ene[LC_KN_NSHELLS];
+    for (int j = 0; j < n_active; j++) ene[j] = 0.0;
+
     double l_peak = 0.0;
+    double prev_t = t_min_day;
 
     for (int i = 0; i < LC_KN_NGRID; i++) {
         double t_day = exp(log_t_min + (log_t_max - log_t_min) * (double)i / (double)(LC_KN_NGRID - 1));
         double t_sec = t_day * LC_SECS_DAY;
+        double dt_sec = (i == 0) ? t_sec : ((t_day - prev_t) * LC_SECS_DAY);
 
         double eth_factor = 0.34 * pow(t_day, 0.74);
-        double eth_log_term = (eth_factor > 1e-10) ? log(1.0 + eth_factor) / eth_factor : 1.0;
+        double eth_log_term = (eth_factor > 1e-10) ? log1p(eth_factor) / eth_factor : 1.0;
         double eth = 0.36 * (exp(-0.56 * t_day) + eth_log_term);
 
-        double xn = xn0 * exp(-t_sec / 900.0);
-        double eps_neutron = 3.2e14 * xn;
-        double time_term = 0.5 - atan((t_sec - 1.3) / 0.11) / M_PI;
+        double u_rp = (t_sec - 1.3) / 0.11;
+        double time_term = (u_rp > 0.0) ? (atan(1.0 / u_rp) / M_PI) : (0.5 - atan(u_rp) / M_PI);
         if (time_term < 1e-30) time_term = 1e-30;
-        double eps_rp = 2e18 * eth * pow(time_term, 1.3);
-        double l_heat = m_ej * (eps_neutron + eps_rp) / scale;
+        double edot_rp = 2.0e18 * eth * pow(time_term, 1.3);
+        double exp_neutron = exp(-t_sec / 900.0);
 
-        double xr = 1.0 - xn0;
-        double xn_decayed = xn0 - xn;
-        double kappa_eff = 0.4 * xn_decayed + kappa_r * xr;
-        double t_diff = 3.0 * kappa_eff * m_ej / (4.0 * M_PI * LC_C_CGS_VAL * v * t_sec) + r / LC_C_CGS_VAL;
+        double l_dm_msun = 0.0;
+        for (int j = 0; j < n_active; j++) {
+            double mj = exp(log_m_min + (log_m_max - log_m_min) * (double)j / (double)(LC_KN_NSHELLS - 1));
+            double mj_next = exp(log_m_min + (log_m_max - log_m_min) * (double)(j + 1) / (double)(LC_KN_NSHELLS - 1));
+            double dm_msun = mj_next - mj;
+            double vj = fmin(v0 * pow(mj / m_tot_msun, -1.0 / beta_vel), LC_C_CGS_VAL);
+            double xn0 = 0.8 * (2.0 / M_PI) * atan(1e-8 / mj);
+            double xr = 1.0 - xn0;
 
-        double l_rad = (e_th > 0.0 && t_diff > 0.0) ? e_th / t_diff : 0.0;
+            double xn_t = xn0 * exp_neutron;
+            double edot = 3.2e14 * xn_t + edot_rp;
+            double kappa_j = 0.4 * (xn0 - xn_t) + kappa_r * xr;
+
+            double mj_g = mj * LC_MSUN_CGS;
+            double tdiff = 0.08 * 3.0 * kappa_j * mj_g / (vj * LC_C_CGS_VAL * t_sec * beta_vel);
+            double tesc = fmax(tdiff + t_sec * vj / LC_C_CGS_VAL, 1e-12);
+
+            double loss_rate = 1.0 / t_sec + 1.0 / tesc;
+            double ene_new = fmax((ene[j] + dt_sec * edot) / (1.0 + dt_sec * loss_rate), 0.0);
+            ene[j] = ene_new;
+            l_dm_msun += (ene_new / tesc) * dm_msun;
+        }
+
+        double l_rad = fmax(l_dm_msun, 0.0);
         g->l[i] = l_rad;
         if (l_rad > l_peak) l_peak = l_rad;
-
-        double l_pdv = (r > 0.0) ? e_th * v / r : 0.0;
-        if (i < LC_KN_NGRID - 1) {
-            double t_next = exp(log_t_min + (log_t_max - log_t_min) * (double)(i + 1) / (double)(LC_KN_NGRID - 1));
-            double dt_sec = (t_next - t_day) * LC_SECS_DAY;
-            e_th += (l_heat - l_pdv - l_rad) * dt_sec;
-            if (e_th < 0.0) e_th = 0.0;
-            e_kin += l_pdv * dt_sec;
-            v = sqrt(2.0 * e_kin * scale / m_ej);
-            if (v > LC_C_CGS_VAL) v = LC_C_CGS_VAL;
-            r += v * dt_sec;
-        }
+        prev_t = t_day;
     }
 
     if (l_peak <= 0.0 || !isfinite(l_peak)) return;
@@ -453,6 +485,8 @@ __device__ inline void lc_metzger_kn_grid(const double* p, double phase_max, LcK
 // Linear interpolation of a lc_metzger_kn_grid result at one phase.
 __device__ inline double lc_metzger_kn_interp(const LcKnGrid* g, double phase) {
     if (!g->ok || phase <= 0.0) return 0.0;
+    double t_0 = exp(g->log_t_min);
+    if (phase <= t_0) return g->l[0] * (phase / t_0);
     double dlog = (g->log_t_max - g->log_t_min) / (double)(LC_KN_NGRID - 1);
     double u = (log(phase) - g->log_t_min) / dlog;
     if (u <= 0.0) return g->l[0];

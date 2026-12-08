@@ -177,17 +177,10 @@ kernel void afterglow_eval(
 }
 
 // ===========================================================================
-// Metzger 1-zone kilonova ODE (sequential -- one thread per draw)
+// Metzger velocity-stratified kilonova ODE (one thread per draw)
 // ===========================================================================
 
-// Physical constants
-#define MSUN_CGS  1.989e33f
-#define C_CGS_VAL 2.998e10f
-#define SECS_DAY  86400.0f
-#define METZGER_NGRID 200
-#define METZGER_SCALE 1e30f
-
-// Metzger kernel: one thread per draw, loops over all times.
+// Metzger kernel: one thread per draw, loops over all times via shared LcKnGrid.
 // params layout per draw: [log10_mej, log10_vej, log10_kappa, t0, sigma_extra]
 // Output: out[draw * n_times + ti] = normalized flux at times[ti]
 //
@@ -212,133 +205,26 @@ kernel void metzger_kn_eval(
     if (draw >= n_draws) return;
 
     device const float* p_dev = params + draw * n_params;
-    float m_ej    = pow(10.0f, p_dev[0]) * MSUN_CGS;
-    float v_ej    = pow(10.0f, p_dev[1]) * C_CGS_VAL;
-    float kappa_r = pow(10.0f, p_dev[2]);
-    float t0      = p_dev[3];
+    float local_p[MAX_EVAL_PARAMS];
+    for (int j = 0; j < n_params && j < MAX_EVAL_PARAMS; j++) local_p[j] = p_dev[j];
+    float t0 = local_p[3];
 
-    // Find max phase needed
-    float phase_max = 0.01f;
+    float phase_max = 0.005f;
     for (int i = 0; i < n_times; i++) {
         float ph = times[i] - t0;
         if (ph > phase_max) phase_max = ph;
     }
 
-    if (phase_max <= 0.01f) {
+    LcKnGrid kn;
+    lc_metzger_kn_grid(local_p, phase_max, &kn);
+    if (!kn.ok) {
         for (int i = 0; i < n_times; i++)
             out[draw * n_times + i] = 0.0f;
         return;
     }
 
-    // Build log-spaced time grid
-    float log_t_min = log(0.01f);
-    float log_t_max = log(phase_max * 1.05f);
-
-    // ODE state
-    float ye = 0.1f;
-    float xn0 = 1.0f - 2.0f * ye;
-    // Energies carry a factor 1/METZGER_SCALE. Scaling m_ej before multiplying keeps
-    // every product inside float range (m_ej * v_ej^2 alone overflows).
-    float m_scaled = m_ej / METZGER_SCALE;
-    float e0 = 0.5f * m_scaled * v_ej * v_ej;
-    float e_th = e0;
-    float e_kin = e0;
-    float v = v_ej;
-
-    float grid_t_prev = exp(log_t_min);
-    float r = grid_t_prev * SECS_DAY * v;
-
-    // Store grid values in local arrays (stack-allocated, 200 entries)
-    float grid_t[METZGER_NGRID];
-    float grid_lrad[METZGER_NGRID];
-
-    for (int i = 0; i < METZGER_NGRID; i++) {
-        float t_day = exp(log_t_min + (log_t_max - log_t_min) * float(i) / float(METZGER_NGRID - 1));
-        grid_t[i] = t_day;
-        float t_sec = t_day * SECS_DAY;
-
-        // Thermalization efficiency
-        float eth_factor = 0.34f * pow(t_day, 0.74f);
-        float eth_log_term = (eth_factor > 1e-10f) ? log(1.0f + eth_factor) / eth_factor : 1.0f;
-        float eth = 0.36f * (exp(-0.56f * t_day) + eth_log_term);
-
-        // Heating rate
-        float xn = xn0 * exp(-t_sec / 900.0f);
-        float eps_neutron = 3.2e14f * xn;
-        float time_term = 0.5f - atan((t_sec - 1.3f) / 0.11f) / M_PI_F;
-        if (time_term < 1e-30f) time_term = 1e-30f;
-        float eps_rp = 2e18f * eth * pow(time_term, 1.3f);
-        float l_heat = m_scaled * (eps_neutron + eps_rp);
-
-        // Opacity
-        float xr = 1.0f - xn0;
-        float xn_decayed = xn0 - xn;
-        float kappa_eff = 0.4f * xn_decayed + kappa_r * xr;
-
-        // Diffusion time
-        float t_diff = 3.0f * kappa_eff * m_ej / (4.0f * M_PI_F * C_CGS_VAL * v * t_sec) + r / C_CGS_VAL;
-
-        // Radiative luminosity
-        float l_rad = (e_th > 0.0f && t_diff > 0.0f) ? e_th / t_diff : 0.0f;
-        grid_lrad[i] = l_rad;
-
-        // PdV work
-        float l_pdv = (r > 0.0f) ? e_th * v / r : 0.0f;
-
-        // Euler step
-        if (i < METZGER_NGRID - 1) {
-            float t_next = exp(log_t_min + (log_t_max - log_t_min) * float(i + 1) / float(METZGER_NGRID - 1));
-            float dt_sec = (t_next - t_day) * SECS_DAY;
-            e_th += (l_heat - l_pdv - l_rad) * dt_sec;
-            if (e_th < 0.0f) e_th = 0.0f;
-            e_kin += l_pdv * dt_sec;
-            v = sqrt(2.0f * e_kin / m_scaled);
-            if (v > C_CGS_VAL) v = C_CGS_VAL;
-            r += v * dt_sec;
-        }
-    }
-
-    // Find peak luminosity for normalization
-    float l_peak = -1e38f;
-    for (int i = 0; i < METZGER_NGRID; i++) {
-        if (grid_lrad[i] > l_peak) l_peak = grid_lrad[i];
-    }
-
-    if (l_peak <= 0.0f || !isfinite(l_peak)) {
-        for (int i = 0; i < n_times; i++)
-            out[draw * n_times + i] = 0.0f;
-        return;
-    }
-
-    // Normalize
-    for (int i = 0; i < METZGER_NGRID; i++) {
-        grid_lrad[i] /= l_peak;
-    }
-
-    // Interpolate for each observation time
     for (int ti = 0; ti < n_times; ti++) {
-        float phase = times[ti] - t0;
-        float val = 0.0f;
-
-        if (phase <= 0.0f) {
-            val = 0.0f;
-        } else if (phase <= grid_t[0]) {
-            val = grid_lrad[0];
-        } else if (phase >= grid_t[METZGER_NGRID - 1]) {
-            val = grid_lrad[METZGER_NGRID - 1];
-        } else {
-            // Binary search for interval
-            int lo = 0, hi = METZGER_NGRID - 1;
-            while (hi - lo > 1) {
-                int mid = (lo + hi) / 2;
-                if (grid_t[mid] < phase) lo = mid;
-                else hi = mid;
-            }
-            float frac = (phase - grid_t[lo]) / (grid_t[hi] - grid_t[lo]);
-            val = grid_lrad[lo] + frac * (grid_lrad[hi] - grid_lrad[lo]);
-        }
-
-        out[draw * n_times + ti] = val;
+        out[draw * n_times + ti] = lc_metzger_kn_interp(&kn, times[ti] - t0);
     }
 }
 

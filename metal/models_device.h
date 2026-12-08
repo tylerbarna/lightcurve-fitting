@@ -10,17 +10,30 @@ using namespace metal;
 // Device helpers
 // ===========================================================================
 
-inline float lc_softplus(float x) {
-    return log(1.0f + exp(x)) + 1e-6f;
+inline float lc_softplus_raw(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return exp(x);
+    if (x > 0.0f) return x + log(1.0f + exp(-x));
+    float ex = exp(x);
+    return (ex < 1e-4f) ? (ex * (1.0f - 0.5f * ex)) : log(1.0f + ex);
 }
 
-inline float lc_softplus_grad(float x) {
-    // d/dx softplus(x) = sigmoid(x) = exp(x)/(1+exp(x))
-    return exp(x) / (1.0f + exp(x));
+inline float lc_softplus(float x) {
+    return lc_softplus_raw(x) + 1e-6f;
 }
 
 inline float lc_sigmoid(float x) {
-    return 1.0f / (1.0f + exp(-x));
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + exp(-x));
+    } else {
+        float ex = exp(x);
+        return ex / (1.0f + ex);
+    }
+}
+
+inline float lc_softplus_grad(float x) {
+    // d/dx softplus(x) = sigmoid(x)
+    return lc_sigmoid(x);
 }
 
 inline float lc_log_normal_cdf_d(float x) {
@@ -139,10 +152,15 @@ inline float lc_afterglow_at(const thread float* p, float t) {
     float t_b    = exp(p[2]);
     float alpha1 = p[3];
     float alpha2 = p[4];
-    float ps     = lc_softplus(t - t0);
-    float ln_r   = log(ps / t_b);
-    float u1     = exp(2.0f * alpha1 * ln_r);
-    float u2     = exp(2.0f * alpha2 * ln_r);
+    float phase  = t - t0;
+    float s      = max(0.05f * t_b, 1e-9f);
+    float z      = phase / s;
+    float ps     = s * lc_softplus_raw(z) + 1e-6f;
+    float ln_r   = log(ps) - p[2];
+    float e1     = min(max(2.0f * alpha1 * ln_r, -80.0f), 80.0f);
+    float e2     = min(max(2.0f * alpha2 * ln_r, -80.0f), 80.0f);
+    float u1     = exp(e1);
+    float u2     = exp(e2);
     return a * pow(u1 + u2, -0.5f);
 }
 
@@ -321,30 +339,35 @@ inline void lc_shock_cooling_grad(const thread float* p, float t, thread float* 
 
 // Afterglow: params = [log_a, t0, log_t_b, alpha1, alpha2, log_sigma_extra]
 inline void lc_afterglow_grad(const thread float* p, float t, thread float* out) {
-    float a      = exp(p[0]);
-    float t0     = p[1];
-    float t_b    = exp(p[2]);
-    float alpha1 = p[3];
-    float alpha2 = p[4];
-    float phase  = t - t0;
-    float ps     = lc_softplus(phase);
-    float sig_p  = lc_softplus_grad(phase);
-    float r      = ps / t_b;
-    float ln_r   = log(r);
-    float u1     = exp(2.0f * alpha1 * ln_r);
-    float u2     = exp(2.0f * alpha2 * ln_r);
-    float u      = u1 + u2;
-    float flux   = a * pow(u, -0.5f);
-    float u15    = pow(u, -1.5f);
+    float a        = exp(p[0]);
+    float t0       = p[1];
+    float t_b      = exp(p[2]);
+    float alpha1   = p[3];
+    float alpha2   = p[4];
+    float phase    = t - t0;
+    float raw_s    = 0.05f * t_b;
+    bool  s_active = raw_s > 1e-9f;
+    float s        = s_active ? raw_s : 1e-9f;
+    float z        = phase / s;
+    float phi      = lc_softplus_raw(z);
+    float sig_z    = lc_sigmoid(z);
+    float ps       = s * phi + 1e-6f;
+    float ln_r     = log(ps) - p[2];
+    float e1       = min(max(2.0f * alpha1 * ln_r, -80.0f), 80.0f);
+    float e2       = min(max(2.0f * alpha2 * ln_r, -80.0f), 80.0f);
+    float u1       = exp(e1);
+    float u2       = exp(e2);
+    float u        = u1 + u2;
+    float flux     = a * pow(u, -0.5f);
+    float df_dlnr  = -flux * (alpha1 * u1 + alpha2 * u2) / u;
 
     out[0] = flux;
-    float du_dps   = (2.0f * alpha1 * u1 + 2.0f * alpha2 * u2) / ps;
-    float dflux_dps = a * (-0.5f) * u15 * du_dps;
-    out[1] = dflux_dps * (-sig_p);
-    float du_dlog_tb = -(2.0f * alpha1 * u1 + 2.0f * alpha2 * u2);
-    out[2] = a * (-0.5f) * u15 * du_dlog_tb;
-    out[3] = a * (-0.5f) * u15 * 2.0f * ln_r * u1;
-    out[4] = a * (-0.5f) * u15 * 2.0f * ln_r * u2;
+    out[1] = df_dlnr * (-sig_z / ps);
+    float dps_dp2  = s_active ? (s * (phi - z * sig_z)) : 0.0f;
+    float dlnr_dp2 = dps_dp2 / ps - 1.0f;
+    out[2] = df_dlnr * dlnr_dp2;
+    out[3] = -flux * (u1 / u) * ln_r;
+    out[4] = -flux * (u2 / u) * ln_r;
     out[5] = 0.0f;
 }
 
@@ -366,20 +389,20 @@ inline bool lc_eval_model_grad(int model_id, const thread float* p, float t, thr
 }
 
 // ===========================================================================
-// MetzgerKN (ODE-based, no analytical gradient)
+// MetzgerKN (velocity-stratified multi-shell ODE, float32-scaled)
 // ===========================================================================
 
-// Note: scale reduced from 1e40 (CUDA/float64) to 1e30 for float32 range.
-#define LC_MSUN_CGS  1.989e33f
-#define LC_C_CGS_VAL 2.998e10f
-#define LC_SECS_DAY  86400.0f
-#define LC_SCALE     1e30f
+// Pre-scaled M_sun / c^2 = 1.989e33 / (2.998e10)^2 = 2.2129484e12 s cm^-2 g
+// and 1e-14 heating unit normalization keep every intermediate well within IEEE-754 float32.
+#define LC_MSUN_OVER_C2 2.2129484e12f
+#define LC_SECS_DAY     86400.0f
 
-#define LC_KN_NGRID 200
+#define LC_KN_NGRID   200
+#define LC_KN_NSHELLS 60
 
 // MetzgerKN luminosity on a log time grid out to 1.05x the source's largest
-// phase, normalized to its peak. All points of a source share one grid, as in
-// metzger_kn_eval_batch on the CPU.
+// phase, normalized to its peak (60-shell velocity-stratified Metzger 2017 ODE
+// with E_th(0) = 0, matching metzger_kn_eval_batch on the CPU and CUDA).
 struct LcKnGrid {
     float l[LC_KN_NGRID];
     float log_t_min;
@@ -389,64 +412,72 @@ struct LcKnGrid {
 
 inline void lc_metzger_kn_grid(const thread float* p, float phase_max, thread LcKnGrid* g) {
     g->ok = false;
-    if (phase_max <= 0.01f) return;
+    if (phase_max <= 0.005f) return;
 
-    float m_ej    = pow(10.0f, p[0]) * LC_MSUN_CGS;
-    float v_ej    = pow(10.0f, p[1]) * LC_C_CGS_VAL;
-    float kappa_r = pow(10.0f, p[2]);
+    float m_tot_msun = min(max(pow(10.0f, p[0]), 1e-7f), 10.0f);
+    float v0_c       = min(max(pow(10.0f, p[1]), 1e-4f), 0.99f);
+    float kappa_r    = max(pow(10.0f, p[2]), 1e-4f);
 
-    g->log_t_min = log(0.01f);
-    g->log_t_max = log(phase_max * 1.05f);
+    const float beta_vel = 3.0f;
+    const float t_min_day = 0.005f;
+    g->log_t_min = log(t_min_day);
+    g->log_t_max = log(max(phase_max * 1.05f, t_min_day * 2.0f));
     float log_t_min = g->log_t_min;
     float log_t_max = g->log_t_max;
 
-    float ye = 0.1f;
-    float xn0 = 1.0f - 2.0f * ye;
-    // Energies carry a factor 1/LC_SCALE. Scaling m_ej before multiplying keeps
-    // every product inside float range (m_ej * v_ej^2 alone overflows).
-    float m_scaled = m_ej / LC_SCALE;
-    float e0 = 0.5f * m_scaled * v_ej * v_ej;
-    float e_th = e0;
-    float e_kin = e0;
-    float v = v_ej;
-    float r = exp(log_t_min) * LC_SECS_DAY * v;
+    float m_min_msun = min(1e-8f, m_tot_msun * 1e-4f);
+    float log_m_min = log(m_min_msun);
+    float log_m_max = log(m_tot_msun);
+    const int n_active = LC_KN_NSHELLS - 1;
+
+    float ene[LC_KN_NSHELLS];
+    for (int j = 0; j < n_active; j++) ene[j] = 0.0f;
+
     float l_peak = 0.0f;
+    float prev_t = t_min_day;
 
     for (int i = 0; i < LC_KN_NGRID; i++) {
-        float t_day = exp(log_t_min + (log_t_max - log_t_min) * (float)i / (float)(LC_KN_NGRID - 1));
+        float t_day = exp(log_t_min + (log_t_max - log_t_min) * float(i) / float(LC_KN_NGRID - 1));
         float t_sec = t_day * LC_SECS_DAY;
+        float dt_sec = (i == 0) ? t_sec : ((t_day - prev_t) * LC_SECS_DAY);
 
         float eth_factor = 0.34f * pow(t_day, 0.74f);
-        float eth_log_term = (eth_factor > 1e-10f) ? log(1.0f + eth_factor) / eth_factor : 1.0f;
+        float eth_log_term = (eth_factor > 1e-4f) ? (log(1.0f + eth_factor) / eth_factor) : (1.0f - 0.5f * eth_factor);
         float eth = 0.36f * (exp(-0.56f * t_day) + eth_log_term);
 
-        float xn = xn0 * exp(-t_sec / 900.0f);
-        float eps_neutron = 3.2e14f * xn;
-        float time_term = 0.5f - atan((t_sec - 1.3f) / 0.11f) / M_PI_F;
-        if (time_term < 1e-30f) time_term = 1e-30f;
-        float eps_rp = 2e18f * eth * pow(time_term, 1.3f);
-        float l_heat = m_scaled * (eps_neutron + eps_rp);
+        float u_rp = (t_sec - 1.3f) / 0.11f;
+        float time_term = (u_rp > 0.0f) ? (atan(1.0f / u_rp) / M_PI_F) : (0.5f - atan(u_rp) / M_PI_F);
+        if (time_term < 1e-24f) time_term = 1e-24f;
+        // Heating scaled by 1e-14 (cancels identically when g->l is normalized by l_peak).
+        float edot_rp = 2.0e4f * eth * pow(time_term, 1.3f);
+        float exp_neutron = exp(-t_sec / 900.0f);
 
-        float xr = 1.0f - xn0;
-        float xn_decayed = xn0 - xn;
-        float kappa_eff = 0.4f * xn_decayed + kappa_r * xr;
-        float t_diff = 3.0f * kappa_eff * m_ej / (4.0f * M_PI_F * LC_C_CGS_VAL * v * t_sec) + r / LC_C_CGS_VAL;
+        float l_dm_msun = 0.0f;
+        for (int j = 0; j < n_active; j++) {
+            float mj = exp(log_m_min + (log_m_max - log_m_min) * float(j) / float(LC_KN_NSHELLS - 1));
+            float mj_next = exp(log_m_min + (log_m_max - log_m_min) * float(j + 1) / float(LC_KN_NSHELLS - 1));
+            float dm_msun = mj_next - mj;
+            float vj_c = min(v0_c * pow(mj / m_tot_msun, -1.0f / beta_vel), 1.0f);
+            float xn0 = 0.8f * (2.0f / M_PI_F) * atan(1e-8f / mj);
+            float xr = 1.0f - xn0;
 
-        float l_rad = (e_th > 0.0f && t_diff > 0.0f) ? e_th / t_diff : 0.0f;
+            float xn_t = xn0 * exp_neutron;
+            float edot = 3.2f * xn_t + edot_rp;
+            float kappa_j = 0.4f * (xn0 - xn_t) + kappa_r * xr;
+
+            float tdiff = 0.08f * 3.0f * kappa_j * mj * LC_MSUN_OVER_C2 / (vj_c * t_sec * beta_vel);
+            float tesc = max(tdiff + t_sec * vj_c, 1e-12f);
+
+            float loss_rate = 1.0f / t_sec + 1.0f / tesc;
+            float ene_new = max((ene[j] + dt_sec * edot) / (1.0f + dt_sec * loss_rate), 0.0f);
+            ene[j] = ene_new;
+            l_dm_msun += (ene_new / tesc) * dm_msun;
+        }
+
+        float l_rad = max(l_dm_msun, 0.0f);
         g->l[i] = l_rad;
         if (l_rad > l_peak) l_peak = l_rad;
-
-        float l_pdv = (r > 0.0f) ? e_th * v / r : 0.0f;
-        if (i < LC_KN_NGRID - 1) {
-            float t_next = exp(log_t_min + (log_t_max - log_t_min) * (float)(i + 1) / (float)(LC_KN_NGRID - 1));
-            float dt_sec = (t_next - t_day) * LC_SECS_DAY;
-            e_th += (l_heat - l_pdv - l_rad) * dt_sec;
-            if (e_th < 0.0f) e_th = 0.0f;
-            e_kin += l_pdv * dt_sec;
-            v = sqrt(2.0f * e_kin / m_scaled);
-            if (v > LC_C_CGS_VAL) v = LC_C_CGS_VAL;
-            r += v * dt_sec;
-        }
+        prev_t = t_day;
     }
 
     if (l_peak <= 0.0f || !isfinite(l_peak)) return;
@@ -457,14 +488,16 @@ inline void lc_metzger_kn_grid(const thread float* p, float phase_max, thread Lc
 // Linear interpolation of a lc_metzger_kn_grid result at one phase.
 inline float lc_metzger_kn_interp(const thread LcKnGrid* g, float phase) {
     if (!g->ok || phase <= 0.0f) return 0.0f;
-    float dlog = (g->log_t_max - g->log_t_min) / (float)(LC_KN_NGRID - 1);
+    float t_0 = exp(g->log_t_min);
+    if (phase <= t_0) return g->l[0] * (phase / t_0);
+    float dlog = (g->log_t_max - g->log_t_min) / float(LC_KN_NGRID - 1);
     float u = (log(phase) - g->log_t_min) / dlog;
     if (u <= 0.0f) return g->l[0];
-    if (u >= (float)(LC_KN_NGRID - 1)) return g->l[LC_KN_NGRID - 1];
-    int i = (int)u;
+    if (u >= float(LC_KN_NGRID - 1)) return g->l[LC_KN_NGRID - 1];
+    int i = int(u);
     if (i > LC_KN_NGRID - 2) i = LC_KN_NGRID - 2;
-    float t_i = exp(g->log_t_min + dlog * (float)i);
-    float t_j = exp(g->log_t_min + dlog * (float)(i + 1));
+    float t_i = exp(g->log_t_min + dlog * float(i));
+    float t_j = exp(g->log_t_min + dlog * float(i + 1));
     float frac = (phase - t_i) / (t_j - t_i);
     return g->l[i] + frac * (g->l[i + 1] - g->l[i]);
 }

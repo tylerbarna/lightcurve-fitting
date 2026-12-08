@@ -294,6 +294,32 @@ fn villar_flux_grad(params: &[f64], t: f64, out: &mut [f64]) {
 }
 
 #[inline]
+fn softplus_raw(x: f64) -> f64 {
+    if x > 35.0 {
+        x
+    } else if x < -35.0 {
+        x.exp()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+#[inline]
+fn softplus(x: f64) -> f64 {
+    softplus_raw(x) + 1e-6
+}
+
+#[inline]
+fn sigmoid_stable(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0 + ex)
+    }
+}
+
+#[inline]
 fn tde_flux_eval(params: &[f64], t: f64) -> f64 {
     let a = params[0].exp();
     let b = params[1];
@@ -302,8 +328,8 @@ fn tde_flux_eval(params: &[f64], t: f64) -> f64 {
     let tau_fall = params[4].exp();
     let alpha = params[5];
     let phase = t - t0;
-    let sig = 1.0 / (1.0 + (-phase / tau_rise).exp());
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
+    let sig = sigmoid_stable(phase / tau_rise);
+    let phase_soft = softplus(phase);
     let w = 1.0 + phase_soft / tau_fall;
     let decay = w.powf(-alpha);
     a * sig * decay + b
@@ -317,9 +343,9 @@ fn tde_flux_grad(params: &[f64], t: f64, out: &mut [f64]) {
     let tau_fall = params[4].exp();
     let alpha = params[5];
     let phase = t - t0;
-    let sig = 1.0 / (1.0 + (-phase / tau_rise).exp());
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
-    let sig_phase = phase.exp() / (1.0 + phase.exp());
+    let sig = sigmoid_stable(phase / tau_rise);
+    let phase_soft = softplus(phase);
+    let sig_phase = sigmoid_stable(phase);
     let w = 1.0 + phase_soft / tau_fall;
     let decay = w.powf(-alpha);
     let base = a * sig * decay;
@@ -342,8 +368,8 @@ fn arnett_flux_eval(params: &[f64], t: f64) -> f64 {
     let tau_m = params[2].exp();
     let logit_f = params[3];
     let phase = t - t0;
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
-    let f = 1.0 / (1.0 + (-logit_f).exp());
+    let phase_soft = softplus(phase);
+    let f = sigmoid_stable(logit_f);
     const TAU_NI: f64 = 8.8;
     const TAU_CO: f64 = 111.3;
     let e_ni = (-phase_soft / TAU_NI).exp();
@@ -361,9 +387,9 @@ fn arnett_flux_grad(params: &[f64], t: f64, out: &mut [f64]) {
     let tau_m = params[2].exp();
     let logit_f = params[3];
     let phase = t - t0;
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
-    let sig_p = phase.exp() / (1.0 + phase.exp());
-    let f = 1.0 / (1.0 + (-logit_f).exp());
+    let phase_soft = softplus(phase);
+    let sig_p = sigmoid_stable(phase);
+    let f = sigmoid_stable(logit_f);
     const TAU_NI: f64 = 8.8;
     const TAU_CO: f64 = 111.3;
     let e_ni = (-phase_soft / TAU_NI).exp();
@@ -390,7 +416,7 @@ fn magnetar_flux_eval(params: &[f64], t: f64) -> f64 {
     let tau_sd = params[2].exp();
     let tau_diff = params[3].exp();
     let phase = t - t0;
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
+    let phase_soft = softplus(phase);
     let w = 1.0 + phase_soft / tau_sd;
     let spindown = w.powi(-2);
     let x = phase_soft / tau_diff;
@@ -405,8 +431,8 @@ fn magnetar_flux_grad(params: &[f64], t: f64, out: &mut [f64]) {
     let tau_sd = params[2].exp();
     let tau_diff = params[3].exp();
     let phase = t - t0;
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
-    let sig_p = phase.exp() / (1.0 + phase.exp());
+    let phase_soft = softplus(phase);
+    let sig_p = sigmoid_stable(phase);
     let w = 1.0 + phase_soft / tau_sd;
     let spindown = w.powi(-2);
     let x = phase_soft / tau_diff;
@@ -430,8 +456,8 @@ fn shockcooling_flux_eval(params: &[f64], t: f64) -> f64 {
     let n = params[2];
     let tau_tr = params[3].exp();
     let phase = t - t0;
-    let sig5 = 1.0 / (1.0 + (-phase * 5.0).exp());
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
+    let sig5 = sigmoid_stable(phase * 5.0);
+    let phase_soft = softplus(phase);
     let cooling = phase_soft.powf(-n);
     let ratio = phase_soft / tau_tr;
     let cutoff = (-ratio * ratio).exp();
@@ -445,9 +471,9 @@ fn shockcooling_flux_grad(params: &[f64], t: f64, out: &mut [f64]) {
     let n = params[2];
     let tau_tr = params[3].exp();
     let phase = t - t0;
-    let sig5 = 1.0 / (1.0 + (-phase * 5.0).exp());
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
-    let sig_p = phase.exp() / (1.0 + phase.exp());
+    let sig5 = sigmoid_stable(phase * 5.0);
+    let phase_soft = softplus(phase);
+    let sig_p = sigmoid_stable(phase);
     let cooling = phase_soft.powf(-n);
     let ratio = phase_soft / tau_tr;
     let cutoff = (-ratio * ratio).exp();
@@ -472,11 +498,12 @@ fn afterglow_flux_eval(params: &[f64], t: f64) -> f64 {
     let alpha1 = params[3];
     let alpha2 = params[4];
     let phase = t - t0;
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
-    let r = phase_soft / t_b;
-    let ln_r = r.ln();
-    let u1 = (2.0 * alpha1 * ln_r).exp();
-    let u2 = (2.0 * alpha2 * ln_r).exp();
+    let s = (0.05 * t_b).max(1e-9);
+    let z = phase / s;
+    let phase_soft = s * softplus_raw(z) + 1e-6;
+    let ln_r = phase_soft.ln() - params[2];
+    let u1 = (2.0 * alpha1 * ln_r).clamp(-500.0, 500.0).exp();
+    let u2 = (2.0 * alpha2 * ln_r).clamp(-500.0, 500.0).exp();
     let u = u1 + u2;
     a * u.powf(-0.5)
 }
@@ -489,23 +516,31 @@ fn afterglow_flux_grad(params: &[f64], t: f64, out: &mut [f64]) {
     let alpha1 = params[3];
     let alpha2 = params[4];
     let phase = t - t0;
-    let phase_soft = (1.0 + phase.exp()).ln() + 1e-6;
-    let sig_p = phase.exp() / (1.0 + phase.exp());
-    let r = phase_soft / t_b;
-    let ln_r = r.ln();
-    let u1 = (2.0 * alpha1 * ln_r).exp();
-    let u2 = (2.0 * alpha2 * ln_r).exp();
+    let raw_s = 0.05 * t_b;
+    let s_active = raw_s > 1e-9;
+    let s = if s_active { raw_s } else { 1e-9 };
+    let z = phase / s;
+    let phi = softplus_raw(z);
+    let sig_z = sigmoid_stable(z);
+    let phase_soft = s * phi + 1e-6;
+    let ln_r = phase_soft.ln() - params[2];
+    let u1 = (2.0 * alpha1 * ln_r).clamp(-500.0, 500.0).exp();
+    let u2 = (2.0 * alpha2 * ln_r).clamp(-500.0, 500.0).exp();
     let u = u1 + u2;
     let flux = a * u.powf(-0.5);
 
+    // dF / d(ln r) = -F * (alpha1 * u1 + alpha2 * u2) / u
+    let df_dlnr = -flux * (alpha1 * u1 + alpha2 * u2) / u;
+
     out[0] = flux;
-    let du_dps = (2.0 * alpha1 * u1 + 2.0 * alpha2 * u2) / phase_soft;
-    let dflux_dps = a * (-0.5) * u.powf(-1.5) * du_dps;
-    out[1] = dflux_dps * (-sig_p);
-    let du_dlog_tb = -(2.0 * alpha1 * u1 + 2.0 * alpha2 * u2);
-    out[2] = a * (-0.5) * u.powf(-1.5) * du_dlog_tb;
-    out[3] = a * (-0.5) * u.powf(-1.5) * 2.0 * ln_r * u1;
-    out[4] = a * (-0.5) * u.powf(-1.5) * 2.0 * ln_r * u2;
+    // d(phase_soft)/dt0 = -sig_z => d(ln r)/dt0 = -sig_z / phase_soft
+    out[1] = df_dlnr * (-sig_z / phase_soft);
+    // When s = 0.05 * exp(p2) > 1e-9: d(phase_soft)/dp2 = s * (phi - z * sig_z)
+    let dps_dp2 = if s_active { s * (phi - z * sig_z) } else { 0.0 };
+    let dlnr_dp2 = dps_dp2 / phase_soft - 1.0;
+    out[2] = df_dlnr * dlnr_dp2;
+    out[3] = -flux * (u1 / u) * ln_r;
+    out[4] = -flux * (u2 / u) * ln_r;
     out[5] = 0.0;
 }
 
@@ -538,92 +573,179 @@ fn eval_model_grad(model: SviModel, params: &[f64], t: f64, out: &mut [f64]) {
 }
 
 // ---------------------------------------------------------------------------
-// Metzger 1-zone kilonova
+// Multi-shell Metzger (2017) kilonova solver
 // ---------------------------------------------------------------------------
 
-fn metzger_kn_eval_batch(params: &[f64], obs_times: &[f64]) -> Vec<f64> {
-    let m_ej = 10f64.powf(params[0]) * MSUN_CGS;
-    let v_ej = 10f64.powf(params[1]) * C_CGS;
-    let kappa_r = 10f64.powf(params[2]);
-    let t0 = params[3];
+/// Solve the velocity-stratified Metzger (2017, Living Rev. Relativ. 20, 3) /
+/// NMMA `eff_metzger_lc` kilonova thermal-diffusion ODE with `E_th(0) = 0` and
+/// a receding `tau = 1` photosphere, returning `(grid_t_day, grid_lbol_erg_s, grid_r_ph_cm)`.
+fn solve_metzger_multishell(
+    m_ej_msun: f64,
+    v0_c: f64,
+    kappa_r: f64,
+    phase_max: f64,
+    n_grid: usize,
+    n_shells: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let m_tot_msun = m_ej_msun.clamp(1e-7, 10.0);
+    let v0 = (v0_c * C_CGS).clamp(1e-4 * C_CGS, 0.99 * C_CGS);
+    let kappa_r = kappa_r.max(1e-4);
+    const BETA_VEL: f64 = 3.0;
+    const T_MIN_DAY: f64 = 0.005;
 
-    let phases: Vec<f64> = obs_times.iter().map(|&t| t - t0).collect();
-    let phase_max = phases.iter().cloned().fold(0.01f64, f64::max);
-    if phase_max <= 0.01 {
-        return vec![0.0; obs_times.len()];
-    }
-
-    let n_grid: usize = 200;
-    let log_t_min = 0.01f64.ln();
-    let log_t_max = (phase_max * 1.05).ln();
+    let log_t_min = T_MIN_DAY.ln();
+    let log_t_max = (phase_max * 1.05).max(T_MIN_DAY * 2.0).ln();
     let grid_t_day: Vec<f64> = (0..n_grid)
         .map(|i| (log_t_min + (log_t_max - log_t_min) * i as f64 / (n_grid - 1) as f64).exp())
         .collect();
 
-    let ye: f64 = 0.1;
-    let xn0: f64 = 1.0 - 2.0 * ye;
+    let n_sh = n_shells.max(8);
+    let m_min_msun = (1e-8_f64).min(m_tot_msun * 1e-4);
+    let log_m_min = m_min_msun.ln();
+    let log_m_max = m_tot_msun.ln();
+    let m_edges: Vec<f64> = (0..n_sh)
+        .map(|j| (log_m_min + (log_m_max - log_m_min) * j as f64 / (n_sh - 1) as f64).exp())
+        .collect();
 
-    let scale: f64 = 1e40;
-    let e0 = 0.5 * m_ej * v_ej * v_ej;
-    let mut e_th = e0 / scale;
-    let mut e_kin = e0 / scale;
-    let mut v = v_ej;
-    let mut r = grid_t_day[0] * SECS_PER_DAY * v;
+    let n_active = n_sh - 1;
+    let mut m_sh = Vec::with_capacity(n_active);
+    let mut dm_msun = Vec::with_capacity(n_active);
+    let mut vm = Vec::with_capacity(n_active);
+    let mut xn0 = Vec::with_capacity(n_active);
+    let mut xr = Vec::with_capacity(n_active);
 
-    let mut grid_lrad: Vec<f64> = Vec::with_capacity(n_grid);
+    const MN_PREC_MSUN: f64 = 1e-8;
+    const XN0_MAX: f64 = 0.8; // Y_e = 0.1
+
+    for j in 0..n_active {
+        let mj = m_edges[j];
+        m_sh.push(mj);
+        dm_msun.push(m_edges[j + 1] - mj);
+        let vj = (v0 * (mj / m_tot_msun).powf(-1.0 / BETA_VEL)).min(C_CGS);
+        vm.push(vj);
+        let xnj = XN0_MAX * std::f64::consts::FRAC_2_PI * (MN_PREC_MSUN / mj).atan();
+        xn0.push(xnj);
+        xr.push(1.0 - xnj);
+    }
+
+    // Specific thermal energy per shell in erg/g, initialized to 0 (freshly synthesized
+    // radioactive heating dominates over adiabatically expanded merger shock heat).
+    let mut ene = vec![0.0_f64; n_active];
+    let mut tau_shells = vec![0.0_f64; n_active];
+
+    let mut grid_lbol = Vec::with_capacity(n_grid);
+    let mut grid_r_ph = Vec::with_capacity(n_grid);
 
     for i in 0..n_grid {
         let t_day = grid_t_day[i];
         let t_sec = t_day * SECS_PER_DAY;
-
-        let eth_factor = 0.34 * t_day.powf(0.74);
-        let eth = 0.36
-            * ((-0.56 * t_day).exp()
-                + if eth_factor > 1e-10 {
-                    (1.0 + eth_factor).ln() / eth_factor
-                } else {
-                    1.0
-                });
-
-        let xn = xn0 * (-t_sec / 900.0).exp();
-        let eps_neutron = 3.2e14 * xn;
-        let time_term = (0.5 - ((t_sec - 1.3) / 0.11).atan() / std::f64::consts::PI).max(1e-30);
-        let eps_rp = 2e18 * eth * time_term.powf(1.3);
-        let l_heat = m_ej * (eps_neutron + eps_rp) / scale;
-
-        let xr = 1.0 - xn0;
-        let xn_decayed = xn0 - xn;
-        let kappa_eff = 0.4 * xn_decayed + kappa_r * xr;
-
-        let t_diff =
-            3.0 * kappa_eff * m_ej / (4.0 * std::f64::consts::PI * C_CGS * v * t_sec) + r / C_CGS;
-
-        let l_rad = if e_th > 0.0 && t_diff > 0.0 {
-            e_th / t_diff
+        let dt_sec = if i == 0 {
+            t_sec
         } else {
-            0.0
+            (grid_t_day[i] - grid_t_day[i - 1]) * SECS_PER_DAY
         };
-        grid_lrad.push(l_rad);
 
-        let l_pdv = if r > 0.0 { e_th * v / r } else { 0.0 };
+        // Barnes et al. (2016) / Metzger (2017) r-process thermalization efficiency
+        let eth_factor = 0.34 * t_day.powf(0.74);
+        let eth_log = if eth_factor > 1e-10 {
+            eth_factor.ln_1p() / eth_factor
+        } else {
+            1.0
+        };
+        let eth = 0.36 * ((-0.56 * t_day).exp() + eth_log);
 
-        if i < n_grid - 1 {
-            let dt_sec = (grid_t_day[i + 1] - grid_t_day[i]) * SECS_PER_DAY;
-            e_th += (l_heat - l_pdv - l_rad) * dt_sec;
-            if e_th < 0.0 {
-                e_th = 0.0;
-            }
-            e_kin += l_pdv * dt_sec;
-            v = (2.0 * e_kin * scale / m_ej).sqrt().min(C_CGS);
-            r += v * dt_sec;
+        // Korobkin et al. (2012) r-process heating using exact atan(1/u) identity for u > 0
+        // to eliminate floating-point cancellation at t >> 1.3 s.
+        let u_rp = (t_sec - 1.3) / 0.11;
+        let time_term = if u_rp > 0.0 {
+            (1.0 / u_rp).atan() / std::f64::consts::PI
+        } else {
+            0.5 - u_rp.atan() / std::f64::consts::PI
         }
+        .max(1e-30);
+        let edot_rp = 2.0e18 * eth * time_term.powf(1.3);
+        let exp_neutron = (-t_sec / 900.0).exp();
+
+        let mut l_dm_msun = 0.0_f64;
+        for j in 0..n_active {
+            let xn_t = xn0[j] * exp_neutron;
+            let edot = 3.2e14 * xn_t + edot_rp;
+            let kappa_j = 0.4 * (xn0[j] - xn_t) + kappa_r * xr[j];
+
+            let mj_g = m_sh[j] * MSUN_CGS;
+            let vj = vm[j];
+            let tdiff = 0.08 * 3.0 * kappa_j * mj_g / (vj * C_CGS * t_sec * BETA_VEL);
+            let tesc = (tdiff + t_sec * vj / C_CGS).max(1e-12);
+
+            // Unconditionally stable implicit backward-Euler step:
+            // (ene_new - ene) / dt = edot - ene_new / t_sec - ene_new / tesc
+            let loss_rate = 1.0 / t_sec + 1.0 / tesc;
+            let ene_new = ((ene[j] + dt_sec * edot) / (1.0 + dt_sec * loss_rate)).max(0.0);
+            ene[j] = ene_new;
+
+            let lum_j = ene_new / tesc;
+            l_dm_msun += lum_j * dm_msun[j];
+
+            let r_j = vj * t_sec;
+            tau_shells[j] = mj_g * kappa_j / (4.0 * std::f64::consts::PI * r_j * r_j);
+        }
+
+        let l_bol = (l_dm_msun * MSUN_CGS).max(0.0);
+
+        // Receding tau = 1 photosphere (interpolated smoothly in log-tau across the tau = 1 crossing;
+        // clamps to innermost v0 * t_sec once total ejecta optical depth drops below unity).
+        let v_ph = if tau_shells[0] >= 1.0 {
+            vm[0]
+        } else if tau_shells[n_active - 1] <= 1.0 {
+            v0
+        } else {
+            let mut v_cross = v0;
+            for j in 0..(n_active - 1) {
+                let tau_lo = tau_shells[j];
+                let tau_hi = tau_shells[j + 1];
+                if tau_lo <= 1.0 && tau_hi >= 1.0 {
+                    let denom = tau_hi.ln() - tau_lo.ln();
+                    let w = if denom.abs() > 1e-12 {
+                        (-tau_lo.ln() / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    v_cross = (vm[j].ln() + w * (vm[j + 1].ln() - vm[j].ln())).exp();
+                    break;
+                }
+            }
+            v_cross
+        };
+        let r_ph = v_ph * t_sec;
+
+        grid_lbol.push(l_bol);
+        grid_r_ph.push(r_ph);
     }
 
-    let l_peak = grid_lrad.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    (grid_t_day, grid_lbol, grid_r_ph)
+}
+
+fn metzger_kn_eval_batch(params: &[f64], obs_times: &[f64]) -> Vec<f64> {
+    let m_ej_msun = 10f64.powf(params[0]);
+    let v0_c = 10f64.powf(params[1]);
+    let kappa_r = 10f64.powf(params[2]);
+    let t0 = params[3];
+
+    let phases: Vec<f64> = obs_times.iter().map(|&t| t - t0).collect();
+    let phase_max = phases.iter().cloned().fold(0.005f64, f64::max);
+    if phase_max <= 0.005 {
+        return vec![0.0; obs_times.len()];
+    }
+
+    let n_grid: usize = 200;
+    let (grid_t_day, grid_lbol, _) =
+        solve_metzger_multishell(m_ej_msun, v0_c, kappa_r, phase_max, n_grid, 60);
+
+    let l_peak = grid_lbol.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     if l_peak <= 0.0 || !l_peak.is_finite() {
         return vec![0.0; obs_times.len()];
     }
-    let grid_norm: Vec<f64> = grid_lrad.iter().map(|l| l / l_peak).collect();
+    let grid_norm: Vec<f64> = grid_lbol.iter().map(|l| l / l_peak).collect();
 
     phases
         .iter()
@@ -632,7 +754,7 @@ fn metzger_kn_eval_batch(params: &[f64], obs_times: &[f64]) -> Vec<f64> {
                 return 0.0;
             }
             if phase <= grid_t_day[0] {
-                return grid_norm[0];
+                return grid_norm[0] * (phase / grid_t_day[0]);
             }
             if phase >= grid_t_day[n_grid - 1] {
                 return *grid_norm.last().unwrap();
@@ -647,8 +769,9 @@ fn metzger_kn_eval_batch(params: &[f64], obs_times: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Evaluate the Metzger 1-zone kilonova model returning per-band apparent AB
-/// magnitudes via blackbody emission, matching the NMMA `metzger_lc` approach.
+/// Evaluate the velocity-stratified 300-shell Metzger (2017) kilonova model returning
+/// per-band apparent AB magnitudes via hemispherical Lambertian blackbody emission
+/// (`F_nu = pi * B_nu(T_eff) * (R_ph / d_L)^2`), matching NMMA `eff_metzger_lc`.
 ///
 /// # Parameters
 /// - `params`: `[log10(mej/Msun), log10(vej/c), log10(kappa), t0_offset]`
@@ -664,16 +787,16 @@ pub fn metzger_kn_mags(
     band_frequencies_hz: &[(&str, f64)],
     d_l_cm: f64,
 ) -> HashMap<String, Vec<f64>> {
-    let m_ej = 10f64.powf(params[0]) * MSUN_CGS;
-    let v_ej = 10f64.powf(params[1]) * C_CGS;
+    let m_ej_msun = 10f64.powf(params[0]);
+    let v0_c = 10f64.powf(params[1]);
     let kappa_r = 10f64.powf(params[2]);
     let t0 = params[3];
 
     let phases: Vec<f64> = obs_times.iter().map(|&t| t - t0).collect();
-    let phase_max = phases.iter().cloned().fold(0.01f64, f64::max);
+    let phase_max = phases.iter().cloned().fold(0.005f64, f64::max);
 
     let faint = 99.0;
-    if phase_max <= 0.01 {
+    if phase_max <= 0.005 || d_l_cm <= 0.0 || !d_l_cm.is_finite() {
         let mut out = HashMap::new();
         for &(name, _) in band_frequencies_hz {
             out.insert(name.to_string(), vec![faint; obs_times.len()]);
@@ -681,88 +804,16 @@ pub fn metzger_kn_mags(
         return out;
     }
 
-    // Build log-spaced time grid
     let n_grid: usize = 200;
-    let log_t_min = 0.01f64.ln();
-    let log_t_max = (phase_max * 1.05).ln();
-    let grid_t_day: Vec<f64> = (0..n_grid)
-        .map(|i| (log_t_min + (log_t_max - log_t_min) * i as f64 / (n_grid - 1) as f64).exp())
-        .collect();
+    let (grid_t_day, grid_lbol, grid_r) =
+        solve_metzger_multishell(m_ej_msun, v0_c, kappa_r, phase_max, n_grid, 300);
 
-    let ye: f64 = 0.1;
-    let xn0: f64 = 1.0 - 2.0 * ye;
-
-    let scale: f64 = 1e40;
-    let e0 = 0.5 * m_ej * v_ej * v_ej;
-    let mut e_th = e0 / scale;
-    let mut e_kin = e0 / scale;
-    let mut v = v_ej;
-    let mut r = grid_t_day[0] * SECS_PER_DAY * v;
-
-    // Store L_rad (scaled) and R at each grid point
-    let mut grid_lrad = Vec::with_capacity(n_grid);
-    let mut grid_r = Vec::with_capacity(n_grid);
-
-    for i in 0..n_grid {
-        let t_day = grid_t_day[i];
-        let t_sec = t_day * SECS_PER_DAY;
-
-        let eth_factor = 0.34 * t_day.powf(0.74);
-        let eth = 0.36
-            * ((-0.56 * t_day).exp()
-                + if eth_factor > 1e-10 {
-                    (1.0 + eth_factor).ln() / eth_factor
-                } else {
-                    1.0
-                });
-
-        let xn = xn0 * (-t_sec / 900.0).exp();
-        let eps_neutron = 3.2e14 * xn;
-        let time_term = (0.5 - ((t_sec - 1.3) / 0.11).atan() / std::f64::consts::PI).max(1e-30);
-        let eps_rp = 2e18 * eth * time_term.powf(1.3);
-        let l_heat = m_ej * (eps_neutron + eps_rp) / scale;
-
-        let xr = 1.0 - xn0;
-        let xn_decayed = xn0 - xn;
-        let kappa_eff = 0.4 * xn_decayed + kappa_r * xr;
-
-        let t_diff =
-            3.0 * kappa_eff * m_ej / (4.0 * std::f64::consts::PI * C_CGS * v * t_sec) + r / C_CGS;
-
-        let l_rad = if e_th > 0.0 && t_diff > 0.0 {
-            e_th / t_diff
-        } else {
-            0.0
-        };
-        grid_lrad.push(l_rad);
-        grid_r.push(r);
-
-        let l_pdv = if r > 0.0 { e_th * v / r } else { 0.0 };
-
-        if i < n_grid - 1 {
-            let dt_sec = (grid_t_day[i + 1] - grid_t_day[i]) * SECS_PER_DAY;
-            e_th += (l_heat - l_pdv - l_rad) * dt_sec;
-            if e_th < 0.0 {
-                e_th = 0.0;
-            }
-            e_kin += l_pdv * dt_sec;
-            v = (2.0 * e_kin * scale / m_ej).sqrt().min(C_CGS);
-            r += v * dt_sec;
-        }
-    }
-
-    // Compute effective temperature on grid:
-    // T_eff = (E_th * scale / (a_rad * (4/3)π R³))^0.25  (from NMMA)
-    // Then L_bol = 4π R² σ T⁴, but we use E_th-derived T directly.
-    // NMMA uses: temp = 1e10 * (3 * E / (arad * 4π R³))^0.25
-    // where E is in 1e40 units. So L_real = grid_lrad * scale (erg/s).
-    // T = (L_real / (4π R² σ))^0.25
     let mut grid_temp = Vec::with_capacity(n_grid);
     let dist_sq = d_l_cm * d_l_cm;
 
     for i in 0..n_grid {
-        let l_real = grid_lrad[i] * scale; // erg/s
-        let r_i = grid_r[i]; // cm
+        let l_real = grid_lbol[i];
+        let r_i = grid_r[i];
         if l_real <= 0.0 || r_i <= 0.0 {
             grid_temp.push(0.0);
             continue;
@@ -771,7 +822,7 @@ pub fn metzger_kn_mags(
         grid_temp.push(if t_eff.is_finite() { t_eff } else { 0.0 });
     }
 
-    // For each band, interpolate T_eff and R to obs times, compute BB flux → AB mag
+    // For each band, interpolate T_eff and R_ph to obs times, compute Lambertian BB flux -> AB mag
     let mut result = HashMap::new();
     for &(band_name, nu) in band_frequencies_hz {
         let mags: Vec<f64> = phases
@@ -780,9 +831,8 @@ pub fn metzger_kn_mags(
                 if phase <= 0.0 {
                     return faint;
                 }
-                // Interpolate T_eff and R from grid
                 let (temp, r_photo) = if phase <= grid_t_day[0] {
-                    (grid_temp[0], grid_r[0])
+                    (grid_temp[0], grid_r[0] * (phase / grid_t_day[0]))
                 } else if phase >= grid_t_day[n_grid - 1] {
                     (grid_temp[n_grid - 1], grid_r[n_grid - 1])
                 } else {
@@ -792,7 +842,8 @@ pub fn metzger_kn_mags(
                         .max(1);
                     let frac =
                         (phase - grid_t_day[idx - 1]) / (grid_t_day[idx] - grid_t_day[idx - 1]);
-                    let t_interp = grid_temp[idx - 1] + frac * (grid_temp[idx] - grid_temp[idx - 1]);
+                    let t_interp =
+                        grid_temp[idx - 1] + frac * (grid_temp[idx] - grid_temp[idx - 1]);
                     let r_interp = grid_r[idx - 1] + frac * (grid_r[idx] - grid_r[idx - 1]);
                     (t_interp, r_interp)
                 };
@@ -801,18 +852,18 @@ pub fn metzger_kn_mags(
                     return faint;
                 }
 
-                // Planck spectral flux density at frequency nu, temperature temp:
-                // F_ν = (2h ν³/c²) / (exp(hν/kT) - 1) × (R/d)²
+                // Hemispherical Lambertian Planck spectral flux density at frequency nu, temperature temp:
+                // F_nu = pi * B_nu(T) * (R_ph / d_L)^2 = (2*pi*h*nu^3 / c^2) / (exp(h*nu/k*T) - 1) * (R_ph / d_L)^2
                 let x = H_PLANCK * nu / (K_BOLTZMANN * temp);
-                let x_clamped = x.min(700.0); // avoid overflow
-                let bb_factor = 2.0 * H_PLANCK * nu * nu * nu / (C_CGS * C_CGS);
+                let x_clamped = x.min(700.0);
+                let bb_factor =
+                    2.0 * std::f64::consts::PI * H_PLANCK * nu * nu * nu / (C_CGS * C_CGS);
                 let f_nu = bb_factor / x_clamped.exp_m1() * (r_photo * r_photo / dist_sq);
 
                 if f_nu <= 0.0 || !f_nu.is_finite() {
                     return faint;
                 }
 
-                // AB magnitude: m = -2.5 log10(F_ν) - 48.6
                 -2.5 * f_nu.log10() - 48.6
             })
             .collect();
@@ -4355,5 +4406,119 @@ mod tests {
         for d in 0..params.len() {
             assert!(params[d] >= lower[d] && params[d] <= upper[d], "param {d} = {} outside bounds", params[d]);
         }
+    }
+
+    #[test]
+    fn afterglow_tb_scaled_softplus_gradients_and_overflow_safety() {
+        // Test both sub-day break (t_b = 0.002 d) and multi-day break (t_b = 4.0 d)
+        for &log_tb in &[0.002_f64.ln(), 4.0_f64.ln()] {
+            let p = [0.7, 10.0, log_tb, -0.8, 1.6, -3.0];
+            let tb = log_tb.exp();
+            for &dt in &[-5.0 * tb, -0.05 * tb, 0.0, 0.05 * tb, 0.5 * tb, 3.0 * tb] {
+                let t = 10.0 + dt;
+                let mut grad = [0.0; 6];
+                afterglow_flux_grad(&p, t, &mut grad);
+                for j in 0..6 {
+                    let scale = if j == 1 { (0.05 * tb).min(1.0) } else { p[j].abs().max(1.0) };
+                    let h = 1e-6 * scale;
+                    let mut p_hi = p;
+                    let mut p_lo = p;
+                    p_hi[j] += h;
+                    p_lo[j] -= h;
+                    let fd = (afterglow_flux_eval(&p_hi, t) - afterglow_flux_eval(&p_lo, t))
+                        / (2.0 * h);
+                    assert!(
+                        (grad[j] - fd).abs() <= 1e-7 + 1e-6 * fd.abs(),
+                        "log_tb={log_tb}, dt={dt}, param {j}: analytic {} vs fd {fd}",
+                        grad[j]
+                    );
+                }
+            }
+        }
+
+        // Sub-day rising->fading afterglow (alpha1 = -0.8, alpha2 = +1.5, t_b = 0.005 d)
+        // must actually rise before t_b and break near t_b rather than being smoothed over 1 day.
+        let p_sub = [0.0, 0.0, 0.005_f64.ln(), -0.8, 1.5, -3.0];
+        let f_early = afterglow_flux_eval(&p_sub, 0.001);
+        let f_break = afterglow_flux_eval(&p_sub, 0.005);
+        let f_late = afterglow_flux_eval(&p_sub, 0.05);
+        assert!(f_break > f_early && f_break > f_late);
+
+        // Overflow safety at extreme phases (+/- 2000 days) across all softplus models
+        for &extreme_t in &[-2000.0, 2000.0] {
+            assert!(tde_flux_eval(&[0.0, 0.0, 0.0, 0.0, 2.0, 1.67, -3.0], extreme_t).is_finite());
+            assert!(arnett_flux_eval(&[0.0, 0.0, 2.5, 0.2, -3.0], extreme_t).is_finite());
+            assert!(magnetar_flux_eval(&[0.0, 0.0, 1.5, 2.5, -3.0], extreme_t).is_finite());
+            assert!(shockcooling_flux_eval(&[0.0, 0.0, 1.1, 2.0, -3.0], extreme_t).is_finite());
+            assert!(afterglow_flux_eval(&p_sub, extreme_t).is_finite());
+        }
+    }
+
+    #[test]
+    fn metzger_multishell_at2017gfo_magnitude_photosphere_recession_and_lambertian_pi() {
+        // Canonical GW170817 / AT2017gfo-like BNS ejecta at d_L = 40 Mpc:
+        // M_ej = 0.02 Msun, v_0 = 0.15 c, kappa_r = 1.0 cm^2/g
+        let params = [0.02_f64.log10(), 0.15_f64.log10(), 0.0, 0.0];
+        let mpc_cm = 3.085677581e24;
+        let d_l_cm = 40.0 * mpc_cm;
+        let obs_times = [0.25, 0.5, 1.0, 2.0, 4.0, 7.0];
+        let nu_r = C_CGS / 6200e-8; // r-band (~6200 A)
+        let mags = metzger_kn_mags(&params, &obs_times, &[("r", nu_r)], d_l_cm);
+        let r_mags = &mags["r"];
+
+        // At 40 Mpc (mu = 33.01), AT2017gfo peaked around r ~ 17.2 mag at ~0.5-1.0 d;
+        // verify physical range [15.5, 19.5] (fixing the old E_th(0)=E_kin ~9 mag / -24 abs mag bug).
+        let peak_r = r_mags.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            (15.5..=19.5).contains(&peak_r),
+            "unexpected 40 Mpc r-band peak mag {peak_r} (r_mags={r_mags:?})"
+        );
+
+        // Verify receding photospheric velocity v_ph(t) = R_ph(t) / t decreases monotonically
+        let (grid_t, _grid_lbol, grid_rph) =
+            solve_metzger_multishell(0.02, 0.15, 1.0, 10.0, 120, 300);
+        let v_early = grid_rph[10] / (grid_t[10] * SECS_PER_DAY);
+        let v_mid = grid_rph[60] / (grid_t[60] * SECS_PER_DAY);
+        let v_late = grid_rph[110] / (grid_t[110] * SECS_PER_DAY);
+        assert!(
+            v_early > v_mid && v_mid >= v_late,
+            "photosphere velocity must recede inward: early={v_early}, mid={v_mid}, late={v_late}"
+        );
+
+        // Verify Lambertian pi * B_nu Stefan-Boltzmann conservation at an exact time-grid node:
+        // int_0^inf 4*pi*d_L^2 * F_nu dnu == L_bol(t_node) within 0.5%
+        let (grid_t_200, grid_lbol_200, _) =
+            solve_metzger_multishell(0.02, 0.15, 1.0, 2.0, 200, 300);
+        let node_idx = 140;
+        let t_node = grid_t_200[node_idx];
+        let l_bol_node = grid_lbol_200[node_idx];
+
+        let n_nu = 500;
+        let log_nu_min = 11.5_f64 * std::f64::consts::LN_10;
+        let log_nu_max = 16.5_f64 * std::f64::consts::LN_10;
+        let nus: Vec<f64> = (0..n_nu)
+            .map(|k| (log_nu_min + (log_nu_max - log_nu_min) * k as f64 / (n_nu - 1) as f64).exp())
+            .collect();
+        let band_owned: Vec<(String, f64)> =
+            nus.iter().enumerate().map(|(k, &nu)| (format!("b{k}"), nu)).collect();
+        let band_refs: Vec<(&str, f64)> =
+            band_owned.iter().map(|(s, nu)| (s.as_str(), *nu)).collect();
+        // Pass [t_node, 2.0] so phase_max == 2.0 matches grid_t_200 identically!
+        let sed_mags = metzger_kn_mags(&params, &[t_node, 2.0], &band_refs, d_l_cm);
+        let mut l_int = 0.0_f64;
+        for k in 0..(n_nu - 1) {
+            let m0 = sed_mags[&band_owned[k].0][0];
+            let m1 = sed_mags[&band_owned[k + 1].0][0];
+            let f0 = if m0 < 90.0 { 10.0_f64.powf(-0.4 * (m0 + 48.6)) } else { 0.0 };
+            let f1 = if m1 < 90.0 { 10.0_f64.powf(-0.4 * (m1 + 48.6)) } else { 0.0 };
+            l_int += 0.5 * (f0 + f1) * (nus[k + 1] - nus[k]);
+        }
+        l_int *= 4.0 * std::f64::consts::PI * d_l_cm * d_l_cm;
+
+        let rel_err = (l_int - l_bol_node).abs() / l_bol_node;
+        assert!(
+            rel_err < 0.005,
+            "integrated 4*pi*d_L^2*F_nu ({l_int:.4e}) != L_bol ({l_bol_node:.4e}), rel_err={rel_err:.4}"
+        );
     }
 }

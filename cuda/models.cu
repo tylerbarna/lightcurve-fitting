@@ -14,11 +14,11 @@
 // ===========================================================================
 
 __device__ inline double softplus(double x) {
-    return log(1.0 + exp(x)) + 1e-6;
+    return lc_softplus(x);
 }
 
 __device__ inline double sigmoid(double x) {
-    return 1.0 / (1.0 + exp(-x));
+    return lc_sigmoid(x);
 }
 
 __device__ inline double log_normal_cdf_d(double x) {
@@ -119,29 +119,14 @@ __device__ inline double shock_cooling_at(const double* p, double t) {
 }
 
 __device__ inline double afterglow_at(const double* p, double t) {
-    double a      = exp(p[0]);
-    double t0     = p[1];
-    double t_b    = exp(p[2]);
-    double alpha1 = p[3];
-    double alpha2 = p[4];
-    double ps     = softplus(t - t0);
-    double ln_r   = log(ps / t_b);
-    double u1     = exp(2.0 * alpha1 * ln_r);
-    double u2     = exp(2.0 * alpha2 * ln_r);
-    return a * pow(u1 + u2, -0.5);
+    return lc_afterglow_at(p, t);
 }
 
 // ===========================================================================
-// Metzger 1-zone kilonova ODE (sequential — one thread per draw)
+// Metzger velocity-stratified kilonova ODE (one thread per draw)
 // ===========================================================================
 
-// Physical constants
-#define MSUN_CGS  1.989e33
-#define C_CGS_VAL 2.998e10
-#define SECS_DAY  86400.0
-#define METZGER_NGRID 200
-
-// Metzger kernel: one thread per draw, loops over all times.
+// Metzger kernel: one thread per draw, loops over all times via shared LcKnGrid.
 // params layout per draw: [log10_mej, log10_vej, log10_kappa, t0, sigma_extra]
 // Output: out[draw * n_times + ti] = normalized flux at times[ti]
 extern "C" __global__ void metzger_kn_eval(
@@ -154,131 +139,24 @@ extern "C" __global__ void metzger_kn_eval(
     if (draw >= n_draws) return;
 
     const double* p = params + draw * n_params;
-    double m_ej   = pow(10.0, p[0]) * MSUN_CGS;
-    double v_ej   = pow(10.0, p[1]) * C_CGS_VAL;
-    double kappa_r = pow(10.0, p[2]);
-    double t0     = p[3];
+    double t0 = p[3];
 
-    // Find max phase needed
-    double phase_max = 0.01;
+    double phase_max = 0.005;
     for (int i = 0; i < n_times; i++) {
         double ph = times[i] - t0;
         if (ph > phase_max) phase_max = ph;
     }
 
-    if (phase_max <= 0.01) {
+    LcKnGrid kn;
+    lc_metzger_kn_grid(p, phase_max, &kn);
+    if (!kn.ok) {
         for (int i = 0; i < n_times; i++)
             out[draw * n_times + i] = 0.0;
         return;
     }
 
-    // Build log-spaced time grid
-    double log_t_min = log(0.01);
-    double log_t_max = log(phase_max * 1.05);
-
-    // ODE state
-    double ye = 0.1;
-    double xn0 = 1.0 - 2.0 * ye;
-    double scale = 1e40;
-    double e0 = 0.5 * m_ej * v_ej * v_ej;
-    double e_th = e0 / scale;
-    double e_kin = e0 / scale;
-    double v = v_ej;
-
-    double grid_t_prev = exp(log_t_min);
-    double r = grid_t_prev * SECS_DAY * v;
-
-    // Store grid values in local arrays (stack-allocated, 200 entries)
-    double grid_t[METZGER_NGRID];
-    double grid_lrad[METZGER_NGRID];
-
-    for (int i = 0; i < METZGER_NGRID; i++) {
-        double t_day = exp(log_t_min + (log_t_max - log_t_min) * (double)i / (double)(METZGER_NGRID - 1));
-        grid_t[i] = t_day;
-        double t_sec = t_day * SECS_DAY;
-
-        // Thermalization efficiency
-        double eth_factor = 0.34 * pow(t_day, 0.74);
-        double eth_log_term = (eth_factor > 1e-10) ? log(1.0 + eth_factor) / eth_factor : 1.0;
-        double eth = 0.36 * (exp(-0.56 * t_day) + eth_log_term);
-
-        // Heating rate
-        double xn = xn0 * exp(-t_sec / 900.0);
-        double eps_neutron = 3.2e14 * xn;
-        double time_term = 0.5 - atan((t_sec - 1.3) / 0.11) / M_PI;
-        if (time_term < 1e-30) time_term = 1e-30;
-        double eps_rp = 2e18 * eth * pow(time_term, 1.3);
-        double l_heat = m_ej * (eps_neutron + eps_rp) / scale;
-
-        // Opacity
-        double xr = 1.0 - xn0;
-        double xn_decayed = xn0 - xn;
-        double kappa_eff = 0.4 * xn_decayed + kappa_r * xr;
-
-        // Diffusion time
-        double t_diff = 3.0 * kappa_eff * m_ej / (4.0 * M_PI * C_CGS_VAL * v * t_sec) + r / C_CGS_VAL;
-
-        // Radiative luminosity
-        double l_rad = (e_th > 0.0 && t_diff > 0.0) ? e_th / t_diff : 0.0;
-        grid_lrad[i] = l_rad;
-
-        // PdV work
-        double l_pdv = (r > 0.0) ? e_th * v / r : 0.0;
-
-        // Euler step
-        if (i < METZGER_NGRID - 1) {
-            double t_next = exp(log_t_min + (log_t_max - log_t_min) * (double)(i + 1) / (double)(METZGER_NGRID - 1));
-            double dt_sec = (t_next - t_day) * SECS_DAY;
-            e_th += (l_heat - l_pdv - l_rad) * dt_sec;
-            if (e_th < 0.0) e_th = 0.0;
-            e_kin += l_pdv * dt_sec;
-            v = sqrt(2.0 * e_kin * scale / m_ej);
-            if (v > C_CGS_VAL) v = C_CGS_VAL;
-            r += v * dt_sec;
-        }
-    }
-
-    // Find peak luminosity for normalization
-    double l_peak = -1e300;
-    for (int i = 0; i < METZGER_NGRID; i++) {
-        if (grid_lrad[i] > l_peak) l_peak = grid_lrad[i];
-    }
-
-    if (l_peak <= 0.0 || !isfinite(l_peak)) {
-        for (int i = 0; i < n_times; i++)
-            out[draw * n_times + i] = 0.0;
-        return;
-    }
-
-    // Normalize
-    for (int i = 0; i < METZGER_NGRID; i++) {
-        grid_lrad[i] /= l_peak;
-    }
-
-    // Interpolate for each observation time
     for (int ti = 0; ti < n_times; ti++) {
-        double phase = times[ti] - t0;
-        double val = 0.0;
-
-        if (phase <= 0.0) {
-            val = 0.0;
-        } else if (phase <= grid_t[0]) {
-            val = grid_lrad[0];
-        } else if (phase >= grid_t[METZGER_NGRID - 1]) {
-            val = grid_lrad[METZGER_NGRID - 1];
-        } else {
-            // Binary search for interval
-            int lo = 0, hi = METZGER_NGRID - 1;
-            while (hi - lo > 1) {
-                int mid = (lo + hi) / 2;
-                if (grid_t[mid] < phase) lo = mid;
-                else hi = mid;
-            }
-            double frac = (phase - grid_t[lo]) / (grid_t[hi] - grid_t[lo]);
-            val = grid_lrad[lo] + frac * (grid_lrad[hi] - grid_lrad[lo]);
-        }
-
-        out[draw * n_times + ti] = val;
+        out[draw * n_times + ti] = lc_metzger_kn_interp(&kn, times[ti] - t0);
     }
 }
 
